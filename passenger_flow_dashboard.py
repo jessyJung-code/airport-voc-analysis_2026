@@ -218,9 +218,22 @@ def render_passenger_flow():
                                          label_visibility="collapsed")
     sens = sens[sens["구역"].isin(chosen_zone)]
     trim = st.sidebar.checkbox("P95 초과 대기·대기열 관측 제외", True, key="pf_trim")
+    little = st.sidebar.checkbox("리틀의 법칙 적용 (대기시간 = 대기열 ÷ 처리 인원)", False, key="pf_little",
+                                 help="켜면 대기시간을 센서의 대기시간 값 대신 리틀의 법칙으로 계산합니다. "
+                                      "W(분) = Σ(대기열 평균 × 60분) ÷ DG 진입 태그 인원. 끄면 기존 센서 평균 대기시간입니다.")
 
     st.caption(f"{month}월 · {terminal} · {period[0]} ~ {period[1]}"
-               + (" · P95 초과 관측 제외" if trim else ""))
+               + (" · P95 초과 관측 제외" if trim else "")
+               + (" · 대기시간: 리틀의 법칙 적용" if little else " · 대기시간: 센서 평균"))
+    if little:
+        st.info("**리틀의 법칙 적용 중** — 대기시간 W(분) = Σ(대기열 L × 60분) ÷ DG 진입 태그 인원(λ·60분). "
+                "시간대별 값은 그 시간의 대기열 평균과 태그 인원으로, 기간·출국장 값은 인원 합계로 가중해 계산합니다. "
+                "대기열이 여러 구역(T1 입구 동·서측, T2 A–D)이면 구역 대기열을 모두 더한 뒤 출국장 태그 인원으로 나누고, "
+                "구역별 그래프는 그 구역이 출국장 대기시간에 기여한 분량(합하면 출국장 값)입니다. "
+                "태그 인원이 0인 시간은 제외합니다.")
+        if terminal == "T2":
+            st.warning("T2 센서 대기열은 값이 과대하거나(9–10월 수백 명, 구역 A–D 중복 집계 가능) 기간별로 멈춰 있어(2–6월 0) "
+                       "리틀의 법칙 값이 비현실적으로 클 수 있습니다. 표본조사와 비교해 참고용으로만 보세요.")
     if st.session_state.get("developer_authenticated", False):
         st.caption("DG 인원은 진입시분 기준 최초 태그입니다. SG 대기와 대기열 길이는 센서 관측 평균이며, "
                    "태그 인원으로 가중하지 않습니다. P95는 월·출국장·센서 구역별로 계산합니다.")
@@ -241,12 +254,30 @@ def render_passenger_flow():
 
     # ---------------- SG 집계 ----------------
     sfx = "_p95" if trim else ""
+
     def sg_agg(keys):
-        r = sens.groupby(keys, as_index=False)[[f"wait_seconds_sum{sfx}", f"wait_seconds_count{sfx}",
-                                                 f"queue_length_sum{sfx}", f"queue_length_count{sfx}"]].sum()
+        return agg_df(sens, keys)
+
+    def agg_df(df, keys):
+        """대기시간·대기열 집계. 리틀의 법칙을 켜면 wait_min = Σ(대기열 평균×60) ÷ Σ태그 인원."""
+        cols = [f"wait_seconds_sum{sfx}", f"wait_seconds_count{sfx}", f"queue_length_sum{sfx}", f"queue_length_count{sfx}"]
+        r = df.groupby(keys, as_index=False)[cols].sum()
         wc, qc = r[f"wait_seconds_count{sfx}"], r[f"queue_length_count{sfx}"]
-        r["wait_min"] = r[f"wait_seconds_sum{sfx}"].div(wc.where(wc > 0)).div(60)
         r["queue"] = r[f"queue_length_sum{sfx}"].div(qc.where(qc > 0))
+        if not little:
+            r["wait_min"] = r[f"wait_seconds_sum{sfx}"].div(wc.where(wc > 0)).div(60)
+            return r
+        base = ["date", "hour", "departure_gate"]
+        extra = [k for k in base if k not in keys]
+        d = df.copy()
+        d["_pm"] = d[f"queue_length_sum{sfx}"].div(d[f"queue_length_count{sfx}"].where(d[f"queue_length_count{sfx}"] > 0)) * 60
+        h = d.groupby(list(keys) + extra, as_index=False)["_pm"].sum()          # 구역 대기열(명·분) 합산
+        tg = tags_g.groupby(base, as_index=False)["tag_count"].sum()
+        h = h.merge(tg, on=base, how="left")
+        h = h[h["tag_count"] > 0]                                               # 태그 없는 시간 제외
+        w = h.groupby(keys, as_index=False).agg(_pm=("_pm", "sum"), _tags=("tag_count", "sum"))
+        w["wait_min"] = w["_pm"] / w["_tags"]
+        r = r.merge(w[list(keys) + ["wait_min"]], on=list(keys), how="left")
         return r
 
     # ---------------- KPI ----------------
@@ -266,14 +297,6 @@ def render_passenger_flow():
     st.divider()
 
     # ---------------- 공통 보조 ----------------
-    def agg_df(df, keys):
-        r = df.groupby(keys, as_index=False)[[f"wait_seconds_sum{sfx}", f"wait_seconds_count{sfx}",
-                                              f"queue_length_sum{sfx}", f"queue_length_count{sfx}"]].sum()
-        wc, qc = r[f"wait_seconds_count{sfx}"], r[f"queue_length_count{sfx}"]
-        r["wait_min"] = r[f"wait_seconds_sum{sfx}"].div(wc.where(wc > 0)).div(60)
-        r["queue"] = r[f"queue_length_sum{sfx}"].div(qc.where(qc > 0))
-        return r
-
     glabel = lambda s: s.astype(str) + "번"
     tag_gate = tags.groupby("departure_gate", as_index=False)["tag_count"].sum()
     tag_gate["출국장"] = glabel(tag_gate["departure_gate"])
